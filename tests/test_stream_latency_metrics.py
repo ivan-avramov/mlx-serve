@@ -1,4 +1,5 @@
 """CPU route tests. No model, sockets, wall-clock sleeps, or GPU access."""
+
 import asyncio
 import json
 import sys
@@ -18,9 +19,15 @@ def run_stream(monkeypatch, tmp_path):
     monkeypatch.setattr(router.metrics, "_requests_file", tmp_path / "requests.jsonl")
     start = 18.0
     clock = SimpleNamespace(now=start)
-    monkeypatch.setattr(router, "time", SimpleNamespace(
-        monotonic=lambda: clock.now, gmtime=wall_time.gmtime, strftime=wall_time.strftime,
-    ))
+    monkeypatch.setattr(
+        router,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.now,
+            gmtime=wall_time.gmtime,
+            strftime=wall_time.strftime,
+        ),
+    )
 
     def run(frames, *, cold=False):
         async def lines():
@@ -31,8 +38,9 @@ def run_stream(monkeypatch, tmp_path):
             yield "data: [DONE]"
 
         fake = SimpleNamespace(aiter_lines=lines, status_code=200, aclose=AsyncMock())
-        fake_client = SimpleNamespace(build_request=lambda *args, **kwargs: object(),
-                                      send=AsyncMock(return_value=fake))
+        fake_client = SimpleNamespace(
+            build_request=lambda *args, **kwargs: object(), send=AsyncMock(return_value=fake)
+        )
         monkeypatch.setattr(router, "_HTTP_CLIENT", fake_client)
 
         async def consume():
@@ -40,7 +48,9 @@ def run_stream(monkeypatch, tmp_path):
                 "http://127.0.0.1:1/v1/chat/completions",
                 {"messages": [{"role": "user", "content": "private-prompt-canary"}]},
                 {"X-OpenWebUI-Chat-Id": "private-session-canary"},
-                "test-model", start, cold,
+                "test-model",
+                start,
+                cold,
             )
             result = []
             async for chunk in resp.body_iterator:
@@ -57,10 +67,15 @@ def run_stream(monkeypatch, tmp_path):
         disk = json.loads((tmp_path / "requests.jsonl").read_text().splitlines()[-1])
         for key in record:
             assert disk[key] == record[key], key
-        for private in ("private-prompt-canary", "private-answer-canary",
-                        "private-reason-canary", "private-session-canary"):
+        for private in (
+            "private-prompt-canary",
+            "private-answer-canary",
+            "private-reason-canary",
+            "private-session-canary",
+        ):
             assert private not in json.dumps(disk)
         return record
+
     return run
 
 
@@ -69,15 +84,19 @@ def event(**delta):
 
 
 def test_reasoning_content_and_delta_times_are_different_observations(run_stream):
-    rec = run_stream([
-        (0.0, event(role="assistant")), (0.1, event(content="")),
-        (0.125, event(content="  ")),
-        (0.25, event(tool_calls=[{"function": {"name": "fixture_tool"}}])),
-        (0.5, event(reasoning_content="private-reason-canary")),
-        (0.75, event(reasoning="several words in this single chunk")),
-        (1.5, event(content="private-answer-canary")),
-        (2.0, {"choices": [], "usage": {"prompt_tokens": 81, "completion_tokens": 11}}),
-    ], cold=True)
+    rec = run_stream(
+        [
+            (0.0, event(role="assistant")),
+            (0.1, event(content="")),
+            (0.125, event(content="  ")),
+            (0.25, event(tool_calls=[{"function": {"name": "fixture_tool"}}])),
+            (0.5, event(reasoning_content="private-reason-canary")),
+            (0.75, event(reasoning="several words in this single chunk")),
+            (1.5, event(content="private-answer-canary")),
+            (2.0, {"choices": [], "usage": {"prompt_tokens": 81, "completion_tokens": 11}}),
+        ],
+        cold=True,
+    )
     assert rec["first_meaningful_delta_ms"] == 250
     assert rec["first_text_delta_ms"] == rec["first_reasoning_delta_ms"] == 500
     assert rec["first_answer_delta_ms"] == 1500
@@ -101,12 +120,20 @@ def test_mixed_frame_counted_once_no_fabricated_token_count(run_stream):
 
 
 def test_no_text_and_reported_zero_are_distinct_from_absence(run_stream):
-    rec = run_stream([
-        (0.1, event(role="assistant")), (0.2, event(content="")),
-        (0.3, {"choices": [], "usage": {"completion_tokens": 0, "prompt_tokens": 9}}),
-    ])
-    for k in ("first_meaningful_delta_ms", "first_reasoning_delta_ms",
-              "first_answer_delta_ms", "first_text_delta_ms", "next_text_delta_gap_ms"):
+    rec = run_stream(
+        [
+            (0.1, event(role="assistant")),
+            (0.2, event(content="")),
+            (0.3, {"choices": [], "usage": {"completion_tokens": 0, "prompt_tokens": 9}}),
+        ]
+    )
+    for k in (
+        "first_meaningful_delta_ms",
+        "first_reasoning_delta_ms",
+        "first_answer_delta_ms",
+        "first_text_delta_ms",
+        "next_text_delta_gap_ms",
+    ):
         assert rec[k] is None, k
     assert rec["text_delta_chunks"] == 0
     assert rec["completion_tokens"] == 0

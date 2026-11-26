@@ -1,4 +1,5 @@
 """Exercise worker log publication against real files in a disposable directory."""
+
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ import pytest
 
 def test_archive_error_preserves_active_attempt_and_recovers(tmp_path, monkeypatch):
     from mlx_serve import process_manager as pm
+
     monkeypatch.setattr(pm, "_LOG_DIR", tmp_path)
     first = SimpleNamespace(model="synthetic", id=str(uuid4()))
     next_attempt = SimpleNamespace(model=first.model, id=str(uuid4()))

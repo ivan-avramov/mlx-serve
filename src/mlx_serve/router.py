@@ -959,7 +959,10 @@ async def legacy_status() -> dict:
 async def status(worker_only: bool = False) -> dict:
     if worker_only:
         # Read worker state without querying MLX or altering the workers.
-        return {"subprocess": process_manager.get_status(reap=False), "runtime": _runtime_versions()}
+        return {
+            "subprocess": process_manager.get_status(reap=False),
+            "runtime": _runtime_versions(),
+        }
     return await legacy_status()
 
 
@@ -978,7 +981,11 @@ async def model_logs(model_name: str) -> dict:
             status_code=404,
             detail={"error": {"message": "No subprocess log available for this model."}},
         ) from None
-    return {"model": model_name, "log_path": str(process_manager._LOG_DIR / f"{model_name}.log"), "lines": lines}
+    return {
+        "model": model_name,
+        "log_path": str(process_manager._LOG_DIR / f"{model_name}.log"),
+        "lines": lines,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -150,17 +150,11 @@ def test_bare_completions_model_not_found(client):
     assert resp.status_code == 404
 
 
-def test_completions_routes_registered(client):
-    """Both /v1/completions and /completions POST routes must exist and the
-    /v1/chat/completions route must remain registered (unchanged)."""
-    routes = {(r.path, frozenset(getattr(r, "methods", None) or set())) for r in client.app.routes}
-    paths = {p for p, _ in routes}
-    assert "/v1/completions" in paths
-    assert "/completions" in paths
-    assert "/v1/chat/completions" in paths  # existing route untouched
-    # The new routes must accept POST.
-    assert any(p == "/v1/completions" and "POST" in m for p, m in routes)
-    assert any(p == "/completions" and "POST" in m for p, m in routes)
+@pytest.mark.parametrize("path", ["/v1/completions", "/completions", "/v1/chat/completions"])
+def test_completions_routes_registered(client, path):
+    response = client.post(path, content=b"{", headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"]["message"] == "Request body must be valid JSON"
 
 
 def test_embeddings_model_not_found(client):

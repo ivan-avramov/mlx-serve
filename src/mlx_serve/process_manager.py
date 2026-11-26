@@ -34,9 +34,14 @@ _VENV_BIN = pathlib.Path(sys.executable).parent
 _MLX_LM_SERVER = _VENV_BIN / "mlx_lm.server"
 _MLX_VLM_SERVER = _VENV_BIN / "mlx_vlm.server"
 
-_LOG_DIR = pathlib.Path(os.environ.get("SABLE_MODEL_LOG_DIR") or pathlib.Path(tempfile.gettempdir()) / "mlx-manager-logs")
+_LOG_DIR = pathlib.Path(
+    os.environ.get("SABLE_MODEL_LOG_DIR")
+    or pathlib.Path(tempfile.gettempdir()) / "mlx-manager-logs"
+)
 _LOG_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
 _PREVIOUS_LOG_LIMIT = 32 * 1024
+_CHECKPOINT_PREFERENCE_ENV = "SABLE_SERIAL_TEXT_APC_BEFORE_USER"
+_CHECKPOINT_WORKER_ENV = "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER"
 _VERIFY_PREFERENCE_ENV = "SABLE_MTP_VERIFY_PREFERENCE"
 _VERIFY_WORKER_ENV = "SABLE_MTP_VERIFY_WORKER"
 _VERIFY_RETRY_ENV = "SABLE_MTP_VERIFY_RETRY"
@@ -261,7 +266,9 @@ def _open_attempt_log(attempt: _WorkerAttempt):
     directory = _open_log_directory()
     tmp = f".{attempt.id}.log"
     try:
-        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        fd = os.open(
+            tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory
+        )
         log = os.fdopen(fd, "w")
         try:
             log.write(f"SABLE_MODEL_ATTEMPT id={attempt.id}\n")
@@ -365,8 +372,19 @@ def _spawn_worker(
     cmd = _build_command(model_cfg)
     preference = _worker_verify_preference(model_cfg)
     env = None
-    if preference or _VERIFY_WORKER_ENV in os.environ or _VERIFY_RETRY_ENV in os.environ:
+    checkpoint_preference = os.environ.get(_CHECKPOINT_PREFERENCE_ENV)
+    if (
+        checkpoint_preference is not None
+        or preference
+        or _VERIFY_WORKER_ENV in os.environ
+        or _VERIFY_RETRY_ENV in os.environ
+    ):
         env = os.environ.copy()
+        if checkpoint_preference is not None:
+            env.pop(_CHECKPOINT_PREFERENCE_ENV)
+            env.pop(_CHECKPOINT_WORKER_ENV, None)
+            if model_cfg.type == "vision":
+                env[_CHECKPOINT_WORKER_ENV] = "1" if checkpoint_preference == "1" else "0"
         env.pop(_VERIFY_WORKER_ENV, None)
         env.pop(_VERIFY_RETRY_ENV, None)
         if preference:
@@ -389,7 +407,12 @@ def _spawn_worker(
     events.emit(
         events.EventType.MODEL_LOADING,
         model=model_name,
-        detail={"hf_path": model_cfg.hf_path, "type": model_cfg.type, "pid": process.pid, **_attempt_detail()},
+        detail={
+            "hf_path": model_cfg.hf_path,
+            "type": model_cfg.type,
+            "pid": process.pid,
+            **_attempt_detail(),
+        },
     )
     events.emit(
         events.EventType.SUBPROCESS_SPAWNED,
@@ -418,7 +441,11 @@ def _diagnose_failure(timeout_seconds: int | None = None) -> dict:
 
     if _stderr_log_handle is not None:
         with contextlib.suppress(OSError):
-            lines = _tail(_stderr_log_handle.fileno(), 32 * 1024).decode("utf-8", errors="replace").splitlines()
+            lines = (
+                _tail(_stderr_log_handle.fileno(), 32 * 1024)
+                .decode("utf-8", errors="replace")
+                .splitlines()
+            )
             detail["stderr_tail"] = [line[-1000:] for line in lines[-15:]]
             text = "\n".join(lines).lower()
             if any(kw in text for kw in ("out of memory", "memoryerror", "malloc", "mlock failed")):
@@ -441,14 +468,22 @@ def _fail_spawn(model_name: str) -> None:
     _state = ModelState.FAILED
     _record_failure(model_name, "worker_launch")
     events.emit(
-        events.EventType.MODEL_FAILED, model=model_name,
+        events.EventType.MODEL_FAILED,
+        model=model_name,
         detail={"reason": "worker_launch", **_attempt_detail()},
     )
     _ready_event.set()
 
 
 async def _terminate_current() -> None:
-    global _attempt, _process, _state, _active_model, _stderr_log_handle, _inactivity_timeout, _ready_event
+    global \
+        _attempt, \
+        _process, \
+        _state, \
+        _active_model, \
+        _stderr_log_handle, \
+        _inactivity_timeout, \
+        _ready_event
     prev_model = _active_model
     worker, _process = _process, None
     _state = ModelState.IDLE
@@ -677,7 +712,11 @@ async def _switch_model(model_name: str) -> None:
 
     async with _switch_lock:
         # Another coroutine may have already loaded this model while we waited
-        if _active_model == model_name and _state in (ModelState.READY, ModelState.LOADING, ModelState.DOWNLOADING):
+        if _active_model == model_name and _state in (
+            ModelState.READY,
+            ModelState.LOADING,
+            ModelState.DOWNLOADING,
+        ):
             return
 
         prev_model = _active_model
@@ -758,7 +797,9 @@ async def ensure_model(model_name: str) -> bool:
         model_cfg = config.MODELS[model_name]
         attempts = 2 if _worker_verify_preference(model_cfg) == "joint-first" else 1
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(ready_event.wait(), timeout=attempts * _readiness_timeout(model_cfg) + 5)
+            await asyncio.wait_for(
+                ready_event.wait(), timeout=attempts * _readiness_timeout(model_cfg) + 5
+            )
 
     if ready_event is not _ready_event or _active_model != model_name or _state != ModelState.READY:
         from fastapi import HTTPException
@@ -828,16 +869,22 @@ def get_status(*, reap: bool = True) -> dict:
         exited = _state == ModelState.READY and _process is not None and _process.poll() is not None
         if exited:
             status.update(state="failed", pid=None, unload_at=None)
-        failure_reason = "worker_exit" if exited else (_attempt.failure_reason if _attempt else None)
+        failure_reason = (
+            "worker_exit" if exited else (_attempt.failure_reason if _attempt else None)
+        )
         failure_at = time.time() if exited else (_attempt.failure_at if _attempt else None)
-        status.update({
-            "attempt_id": _attempt.id if _attempt else None,
-            "attempt_model": _attempt.model if _attempt else None,
-            "attempt_started_at": _attempt.started_at if _attempt else None,
-            "attempt_state": ("failed" if failure_reason else _state.value) if _attempt else None,
-            "failure_reason": failure_reason,
-            "failure_at": failure_at,
-        })
+        status.update(
+            {
+                "attempt_id": _attempt.id if _attempt else None,
+                "attempt_model": _attempt.model if _attempt else None,
+                "attempt_started_at": _attempt.started_at if _attempt else None,
+                "attempt_state": ("failed" if failure_reason else _state.value)
+                if _attempt
+                else None,
+                "failure_reason": failure_reason,
+                "failure_at": failure_at,
+            }
+        )
         if _last_failed_attempt:
             status["last_failed_attempt"] = {
                 "attempt_id": _last_failed_attempt.id,
