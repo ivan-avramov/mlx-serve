@@ -11,13 +11,14 @@ import logging
 import os
 import pathlib
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 
@@ -47,6 +48,8 @@ _VERIFY_WORKER_ENV = "SABLE_MTP_VERIFY_WORKER"
 _VERIFY_RETRY_ENV = "SABLE_MTP_VERIFY_RETRY"
 _VERIFY_PROBE_TIMEOUT_EXIT = 76  # mlx_vlm optional synthetic joint probe only
 _VERIFY_PROBE_TIMEOUT_LINE = b"SABLE_MTP_VERIFY_PROBE_TIMEOUT"
+_WORKER_LAUNCH_ENV = "MLX_VLM_WORKER_LAUNCH_ID"
+_WORKER_API_KEY_ENV = "MLX_VLM_SERVER_API_KEY"
 
 # ---------------------------------------------------------------------------
 # State
@@ -68,6 +71,7 @@ class _WorkerAttempt:
     started_at: float
     failure_reason: str | None = None
     failure_at: float | None = None
+    launch_id: str | None = field(default=None, repr=False)
 
 
 _attempt: _WorkerAttempt | None = None
@@ -372,14 +376,26 @@ def _spawn_worker(
     cmd = _build_command(model_cfg)
     preference = _worker_verify_preference(model_cfg)
     env = None
+    # Fork: bind protected vision readiness to this spawn, never an inherited ID.
+    launch_id = (
+        secrets.token_hex(16)
+        if model_cfg.type == "vision" and os.environ.get(_WORKER_API_KEY_ENV)
+        else None
+    )
+    _attempt.launch_id = launch_id
     checkpoint_preference = os.environ.get(_CHECKPOINT_PREFERENCE_ENV)
     if (
         checkpoint_preference is not None
         or preference
         or _VERIFY_WORKER_ENV in os.environ
         or _VERIFY_RETRY_ENV in os.environ
+        or _WORKER_LAUNCH_ENV in os.environ
+        or launch_id is not None
     ):
         env = os.environ.copy()
+        env.pop(_WORKER_LAUNCH_ENV, None)
+        if launch_id is not None:
+            env[_WORKER_LAUNCH_ENV] = launch_id
         if checkpoint_preference is not None:
             env.pop(_CHECKPOINT_PREFERENCE_ENV)
             env.pop(_CHECKPOINT_WORKER_ENV, None)
@@ -556,16 +572,20 @@ def _reap_exited_worker() -> bool:
 
 
 async def _health_check_loop(worker=None) -> None:
-    """Poll /health every 2s until READY or startup timeout."""
+    """Poll worker readiness every 2s until READY or startup timeout."""
     global _process, _state, _stderr_log_handle
     if worker is None:
         worker = _process
     model_name = _active_model
+    launch_id = _attempt.launch_id if _attempt is not None and _process is worker else None
     model_cfg = config.MODELS.get(model_name) if model_name else None
     readiness_timeout = _readiness_timeout(model_cfg) if model_cfg else config.STARTUP_TIMEOUT
     deadline = time.monotonic() + readiness_timeout
     verification_retried = False
-    async with httpx.AsyncClient() as client:
+    # Fork: retain legacy /health polling; identity probes use a direct client.
+    async with contextlib.AsyncExitStack() as clients:
+        client = None
+        readiness_client = None
         while True:
             if _process is not worker or _active_model != model_name:
                 return
@@ -604,6 +624,7 @@ async def _health_check_loop(worker=None) -> None:
                             _process = worker = _spawn_worker(
                                 model_name, model_cfg, verification_retry=True
                             )
+                            launch_id = _attempt.launch_id
                             deadline = time.monotonic() + readiness_timeout
                         except (OSError, RuntimeError, ValueError):
                             _process = None
@@ -639,13 +660,30 @@ async def _health_check_loop(worker=None) -> None:
             if remaining <= 0:
                 break
             try:
-                resp = await client.get(
-                    f"http://127.0.0.1:{config.MLX_PORT}/health",
-                    timeout=min(2, remaining),
-                )
+                if launch_id is not None:
+                    if readiness_client is None:
+                        readiness_client = await clients.enter_async_context(
+                            httpx.AsyncClient(trust_env=False, follow_redirects=False)
+                        )
+                    resp = await readiness_client.head(
+                        f"http://127.0.0.1:{config.MLX_PORT}/_mlx_ready",
+                        timeout=min(2, remaining),
+                    )
+                    verified = (
+                        resp.status_code == 204
+                        and resp.headers.get("X-MLX-Worker-Launch") == launch_id
+                    )
+                else:
+                    if client is None:
+                        client = await clients.enter_async_context(httpx.AsyncClient())
+                    resp = await client.get(
+                        f"http://127.0.0.1:{config.MLX_PORT}/health",
+                        timeout=min(2, remaining),
+                    )
+                    verified = resp.status_code == 200
                 if _process is not worker or _active_model != model_name:
                     return
-                if resp.status_code == 200 and worker.poll() is None:
+                if verified and worker.poll() is None:
                     _state = ModelState.READY
                     _ready_event.set()
                     _clear_failure()
