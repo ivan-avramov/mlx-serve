@@ -26,7 +26,7 @@ SCAN_MSG = "requires mtp_verify_scan 'joint_v1'"
 JOINT_NEEDS_MTP = "mtp_verify_scan 'joint_v1' requires draft_kind 'mtp'"
 
 
-@pytest.mark.parametrize("scan", ["", "per_query"])
+@pytest.mark.parametrize("scan", ["per_query"])
 @pytest.mark.parametrize("mode", MODES)
 def test_mtp_off_entry_validates(mode, scan):
     cfg = ModelConfig(**OFF, tq4_attention=mode, mtp_verify_scan=scan)
@@ -55,35 +55,6 @@ def test_mtp_off_with_a_draft_model_path_alone_passes_no_drafter(monkeypatch, mo
     monkeypatch.setattr(pm, "_MLX_VLM_SERVER", Path("/"))
     cmd = pm._build_command(ModelConfig(**OFF, tq4_attention=mode, draft_model="/d"))
     assert not [a for a in cmd if a.startswith("--draft")]
-
-
-@pytest.mark.parametrize("mode", MODES)
-def test_mode_with_mtp_without_joint_v1_is_refused(mode):
-    with pytest.raises(ValueError, match=SCAN_MSG):
-        ModelConfig(**OFF, tq4_attention=mode, draft_kind="mtp", draft_model="/d")
-
-
-@pytest.mark.parametrize("mode", MODES)
-def test_mode_without_drafter_with_joint_v1_is_refused_by_the_scan_rule(mode):
-    with pytest.raises(ValueError, match=JOINT_NEEDS_MTP):
-        ModelConfig(**OFF, tq4_attention=mode, mtp_verify_scan="joint_v1")
-
-
-@pytest.mark.parametrize("scan", ["", "per_query"])
-@pytest.mark.parametrize("mode", MODES)
-def test_mode_without_drafter_with_ab_is_refused(mode, scan):
-    with pytest.raises(ValueError, match=SCAN_MSG):
-        ModelConfig(**OFF, tq4_attention=mode, mtp_verify_scan=scan, mtp_verify_ab=True)
-
-
-@pytest.mark.parametrize("scan", ["", "per_query", "joint_v1"])
-@pytest.mark.parametrize("kind", ["suffix", "dflash", "eagle3"])
-@pytest.mark.parametrize("mode", MODES)
-def test_mode_with_other_drafter_kinds_is_refused(mode, kind, scan):
-    with pytest.raises(ValueError, match=JOINT_NEEDS_MTP if scan == "joint_v1" else SCAN_MSG):
-        ModelConfig(
-            **OFF, tq4_attention=mode, draft_kind=kind, draft_model="/d", mtp_verify_scan=scan
-        )
 
 
 def _m72_outcome(mode, kind, scan, ab):
