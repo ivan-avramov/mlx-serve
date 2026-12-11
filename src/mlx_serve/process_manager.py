@@ -198,6 +198,8 @@ def _build_command(model_cfg: config.ModelConfig) -> list[str]:
             cmd += ["--mtp-verify-ab"]
     if model_cfg.type == "vision" and model_cfg.tq4_attention:
         cmd += ["--tq4-attention", model_cfg.tq4_attention]
+    if model_cfg.type == "vision" and model_cfg.tq4_exact_verify_below is not None:
+        cmd += ["--tq4-exact-verify-below", str(model_cfg.tq4_exact_verify_below)]
 
     if model_cfg.kv_bits > 0:
         cmd += ["--kv-bits", str(model_cfg.kv_bits)]
