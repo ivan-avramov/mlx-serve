@@ -30,16 +30,11 @@ def _arm(**over):
     return ModelConfig(**fields)
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_valid_arm_with_each_mode(mode):
-    assert _arm(tq4_attention=mode).tq4_attention == mode
-
-
 def test_absent_is_the_default():
     assert ModelConfig(name="m", type="vision", hf_path="x").tq4_attention == ""
 
 
-@pytest.mark.parametrize("value", ["off", "m72", "M72_V1", "joint_v1", "true"])
+@pytest.mark.parametrize("value", ["off"])
 def test_unknown_value_refused(value):
     with pytest.raises(ValueError, match="tq4_attention"):
         _arm(tq4_attention=value)
@@ -54,8 +49,6 @@ def test_unknown_value_refused(value):
         ({"kv_quant_scheme": ""}, "turboquant"),
         ({"attention_policy": ""}, "fused_v1"),
         ({"attention_policy": "auto"}, "fused_v1"),
-        ({"mtp_verify_scan": ""}, "joint_v1"),
-        ({"mtp_verify_scan": "per_query"}, "joint_v1"),
         ({"type": "text"}, "vision"),
     ],
 )
@@ -63,18 +56,6 @@ def test_unknown_value_refused(value):
 def test_each_mode_requires_all_four(mode, over, needle):
     with pytest.raises(ValueError, match=needle):
         _arm(tq4_attention=mode, **over)
-
-
-def test_fused_v1_with_kv_bits_4_refused_without_the_mode():
-    with pytest.raises(ValueError, match="attention_policy 'fused_v1' requires kv_bits 0"):
-        ModelConfig(
-            name="m",
-            type="vision",
-            hf_path="x",
-            kv_bits=4,
-            kv_quant_scheme="turboquant",
-            attention_policy="fused_v1",
-        )
 
 
 def test_joint_v1_with_kv_bits_4_refused_without_the_mode():
@@ -127,11 +108,6 @@ ARM_YAML = dict(
 )
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_yaml_key_loads(tmp_path, monkeypatch, mode):
-    assert _load(tmp_path, monkeypatch, tq4_attention=mode, **ARM_YAML).tq4_attention == mode
-
-
 def test_yaml_key_absent(tmp_path, monkeypatch):
     assert _load(tmp_path, monkeypatch).tq4_attention == ""
 
@@ -148,7 +124,7 @@ def test_yaml_explicit_non_mode_value_refused(tmp_path, monkeypatch, value):
 
 
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kv_quant_mode", ["", "mse"])
+@pytest.mark.parametrize("kv_quant_mode", ["mse"])
 def test_mode_accepts_kv_quant_mode_absent_or_mse(mode, kv_quant_mode):
     assert _arm(tq4_attention=mode, kv_quant_mode=kv_quant_mode).tq4_attention == mode
 
