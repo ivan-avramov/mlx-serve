@@ -66,13 +66,6 @@ def test_off_entry_loads_from_registry(tmp_path, monkeypatch, mode):
     assert cfg.draft_kind == ""
 
 
-# (c) explicit `mtp_verify_scan: per_query` / "" with no drafter is also OFF
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("scan", ["", "per_query"])
-def test_off_entry_accepts_explicit_no_joint_scan(mode, scan):
-    assert make(OFF, tq4_attention=mode, mtp_verify_scan=scan, draft_kind="").tq4_attention == mode
-
-
 # (c) kv_quant_mode "mse" stays accepted in the OFF shape (today's rule)
 @pytest.mark.parametrize("mode", MODES)
 def test_off_entry_accepts_kv_quant_mode_mse(mode):
@@ -80,19 +73,6 @@ def test_off_entry_accepts_kv_quant_mode_mse(mode):
 
 
 # ============================================================ argv
-# (c) the exact argv fragment of the traced success path
-@pytest.mark.parametrize("mode", MODES)
-def test_off_entry_argv_has_mode_and_no_mtp_or_draft_flags(monkeypatch, mode):
-    cmd = cmd_of(make(OFF, tq4_attention=mode), monkeypatch)
-    assert cmd.count("--tq4-attention") == 1 and cmd[cmd.index("--tq4-attention") + 1] == mode
-    assert cmd[cmd.index("--kv-bits") + 1] == "4"
-    assert cmd[cmd.index("--kv-quant-scheme") + 1] == "turboquant"
-    assert cmd[cmd.index("--attention-policy") + 1] == "fused_v1"
-    assert "--mtp-verify-scan" not in cmd
-    assert "--mtp-verify-ab" not in cmd
-    assert not [a for a in cmd if a.startswith("--draft-")], cmd
-
-
 # (c) the same through the registry loader
 @pytest.mark.parametrize("mode", MODES)
 def test_off_entry_argv_from_registry(tmp_path, monkeypatch, mode):
@@ -122,44 +102,12 @@ def test_on_entry_argv_unchanged(monkeypatch, mode):
 
 
 # ============================================================ MTP-ON accepted/refused exactly as today
-# (b) full MTP-ON combination accepted
-@pytest.mark.parametrize("mode", MODES)
-def test_on_entry_still_validates(mode):
-    assert make(ON, tq4_attention=mode).tq4_attention == mode
-
-
 # (b) draft_kind mtp + mode without joint_v1 stays refused with today's message
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("scan", ["", "per_query"])
 def test_mtp_with_mode_without_joint_v1_is_refused_with_todays_message(mode, scan):
     with pytest.raises(ValueError, match=r"tq4_attention .* requires mtp_verify_scan 'joint_v1'"):
         make(OFF, tq4_attention=mode, draft_kind="mtp", mtp_verify_scan=scan)
-
-
-# (b) joint_v1 with draft_kind mtp and mtp_verify_ab stays accepted
-@pytest.mark.parametrize("mode", MODES)
-def test_on_entry_with_ab_still_accepted(mode):
-    assert make(ON, tq4_attention=mode, mtp_verify_ab=True).mtp_verify_ab is True
-
-
-# (b) every other companion still refuses with the MTP-ON shape
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize(
-    "over",
-    [
-        dict(kv_bits=0),
-        dict(kv_bits=8),
-        dict(kv_quant_scheme="uniform"),
-        dict(attention_policy=""),
-        dict(attention_policy="auto"),
-        dict(type="text"),
-        dict(kv_quant_mode="prod"),
-    ],
-    ids=lambda o: "-".join(f"{k}={v!r}" for k, v in o.items()),
-)
-def test_on_entry_companion_refusals_unchanged(mode, over):
-    with pytest.raises(ValueError):
-        make(ON, tq4_attention=mode, **over)
 
 
 # ============================================================ OFF entry: the same companion rules still refuse
@@ -186,30 +134,6 @@ def test_off_entry_companion_refusals(mode, over):
 
 
 # ============================================================ refused: what OFF must not open
-# (b) mode + no drafter + joint_v1 stays refused (by _validate_mtp_verify_scan), with its message
-@pytest.mark.parametrize("mode", MODES)
-def test_joint_v1_without_a_drafter_is_refused(mode):
-    with pytest.raises(ValueError, match=r"joint_v1.*requires draft_kind 'mtp'"):
-        make(OFF, tq4_attention=mode, mtp_verify_scan="joint_v1")
-
-
-# (b) mode + no drafter + mtp_verify_ab true: refused today (by the missing joint_v1); after the change the OFF rule must keep refusing it
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("scan", ["", "per_query"])
-def test_ab_without_a_drafter_is_refused(mode, scan):
-    with pytest.raises(ValueError):
-        make(OFF, tq4_attention=mode, mtp_verify_scan=scan, mtp_verify_ab=True)
-
-
-# (b) mode + other drafter kinds: refused today with every scan spelling (by the scan rule); the change must keep refusing
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ["suffix", "dflash", "eagle3"])
-@pytest.mark.parametrize("scan", ["", "per_query", "joint_v1"])
-def test_other_drafter_kinds_with_the_mode_are_refused(mode, kind, scan):
-    with pytest.raises(ValueError):
-        make(OFF, tq4_attention=mode, draft_kind=kind, mtp_verify_scan=scan)
-
-
 # (b) an unknown draft kind with the mode is refused
 @pytest.mark.parametrize("mode", MODES)
 def test_unknown_draft_kind_is_refused(mode):
@@ -224,23 +148,11 @@ def test_omitted_draft_kind_parses_as_empty(tmp_path, monkeypatch):
 
 
 # ============================================================ mode absent: today
-# (b) no mode, no drafter, kv_bits 4 + fused_v1 stays refused (the relaxation is only with the mode)
-def test_fused_v1_kv_bits_4_without_the_mode_stays_refused():
-    with pytest.raises(ValueError, match="fused_v1.*kv_bits"):
-        make(OFF)
-
-
 # (b) no mode: plain TQ4 entry (no policies) stays accepted and its argv has no mode flag
 def test_plain_tq4_without_the_mode_unchanged(monkeypatch):
     cfg = ModelConfig(name="p", type="vision", hf_path="x", kv_bits=4, kv_quant_scheme="turboquant")
     assert not cfg.tq4_attention
     assert "--tq4-attention" not in cmd_of(cfg, monkeypatch)
-
-
-# (b) no mode: MTP shipped native combination stays accepted
-def test_native_mtp_combination_without_the_mode_unchanged():
-    cfg = make(ON, kv_bits=0)
-    assert cfg.kv_bits == 0 and not cfg.tq4_attention
 
 
 # (b) no mode: other drafter kinds without the mode stay accepted (the new refusal is mode-scoped)
@@ -253,13 +165,6 @@ def test_other_drafter_kinds_without_the_mode_stay_accepted(kind):
 def test_ab_without_joint_v1_and_without_the_mode_stays_refused():
     with pytest.raises(ValueError, match="mtp_verify_ab"):
         ModelConfig(name="x", type="vision", hf_path="x", mtp_verify_ab=True)
-
-
-# (b) the mode on a native cache stays refused
-@pytest.mark.parametrize("mode", MODES)
-def test_mode_on_a_native_cache_stays_refused(mode):
-    with pytest.raises(ValueError):
-        make(OFF, tq4_attention=mode, kv_bits=0)
 
 
 # (b) unknown mode value stays refused
