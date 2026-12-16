@@ -8,6 +8,7 @@ Config discovery order:
   4. Bundled _default_models.yaml inside the package
 """
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,6 +86,17 @@ def _registry_tq4_exact_verify_below(entry: dict) -> int | None:
     return value
 
 
+def _registry_explicit(entry: dict, key: str):
+    """M87 s1: None only when ``key`` is missing; an explicit null is refused, never read as absent."""
+    if key not in entry:
+        return None
+    if entry[key] is None:
+        raise ValueError(
+            f"Model '{entry.get('name')}': {key} null is invalid (omit the key for absent)."
+        )
+    return entry[key]
+
+
 @dataclass
 class ModelConfig:
     name: str
@@ -149,8 +161,13 @@ class ModelConfig:
     # M86 W4 verify gate on the m72_v1 entry: verify blocks whose first query length is below T
     # route as m72_exact. None => absent, flag not passed (the worker writes its neutral value).
     tq4_exact_verify_below: int | None = None
+    # M87 stage 1 serial text APC policy (vision only). None => absent, flag not passed (the
+    # worker's defaults: 2 hot slots; the device's recommended working set).
+    apc_max_hot: int | None = None
+    apc_memory_limit_gb: float | None = None
 
     def __post_init__(self) -> None:
+        self._validate_apc_policy()
         self._validate_cache_session_shrink()
         self._validate_lazy_prompt_embeddings()
         self._validate_tq4_attention()
@@ -227,6 +244,26 @@ class ModelConfig:
             raise ValueError(f"{key} is refused with mtp_verify_ab.")
         if self.max_kv_cache_size and threshold >= self.max_kv_cache_size:
             raise ValueError(f"{key} must be below max_kv_cache_size ({self.max_kv_cache_size}).")
+
+    def _validate_apc_policy(self) -> None:
+        hot = self.apc_max_hot
+        # bool is an int subclass; float / str are refused rather than coerced.
+        if hot is not None and (type(hot) is not int or hot < 1):
+            raise ValueError(
+                f"Model '{self.name}': apc_max_hot {hot!r} is invalid; it must be an integer >= 1."
+            )
+        limit = self.apc_memory_limit_gb
+        if limit is not None and (
+            type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
+        ):
+            raise ValueError(
+                f"Model '{self.name}': apc_memory_limit_gb {limit!r} is invalid; it must "
+                f"be a positive number of GB."
+            )
+        if (hot is not None or limit is not None) and self.type != "vision":
+            raise ValueError(
+                f"Model '{self.name}': apc_max_hot / apc_memory_limit_gb require type 'vision'."
+            )
 
     def _validate_extra_body(self) -> None:
         if not isinstance(self.extra_body, dict):
@@ -379,6 +416,8 @@ def _load() -> tuple[dict[str, ModelConfig], int, int, int, int, MonitoringConfi
             mtp_verify_ab=entry.get("mtp_verify_ab", False),
             tq4_attention=_registry_tq4_attention(entry),
             tq4_exact_verify_below=_registry_tq4_exact_verify_below(entry),
+            apc_max_hot=_registry_explicit(entry, "apc_max_hot"),
+            apc_memory_limit_gb=_registry_explicit(entry, "apc_memory_limit_gb"),
         )
         if (
             models[entry["name"]].kv_prealloc_tokens
