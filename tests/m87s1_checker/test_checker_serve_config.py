@@ -54,7 +54,9 @@ def test_fractional_limit_survives_forwarding(build):
 def test_yaml_max_hot_wrong_types_refuse_at_load(tmp_path, monkeypatch, raw):
     """NEW: registry values that are not an integer >= 1 refuse at load, naming the key."""
     path = tmp_path / "r.yaml"
-    path.write_text(f"models:\n  - name: c\n    type: vision\n    hf_path: local-model\n    apc_max_hot: {raw}\n")
+    path.write_text(
+        f"models:\n  - name: c\n    type: vision\n    hf_path: local-model\n    apc_max_hot: {raw}\n"
+    )
     monkeypatch.setattr(config, "_CONFIG_PATH", path)
     with pytest.raises(ValueError, match="apc_max_hot"):
         config._load()
