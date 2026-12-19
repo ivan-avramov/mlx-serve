@@ -198,6 +198,13 @@ def _build_command(model_cfg: config.ModelConfig) -> list[str]:
             cmd += ["--mtp-verify-ab"]
     if model_cfg.type == "vision" and model_cfg.tq4_attention:
         cmd += ["--tq4-attention", model_cfg.tq4_attention]
+    if model_cfg.type == "vision" and model_cfg.tq4_exact_verify_below is not None:
+        cmd += ["--tq4-exact-verify-below", str(model_cfg.tq4_exact_verify_below)]
+    # M87 s1: the serial text APC policy knobs, only when the registry sets them.
+    if model_cfg.type == "vision" and model_cfg.apc_max_hot is not None:
+        cmd += ["--apc-max-hot", str(model_cfg.apc_max_hot)]
+    if model_cfg.type == "vision" and model_cfg.apc_memory_limit_gb is not None:
+        cmd += ["--apc-memory-limit-gb", str(model_cfg.apc_memory_limit_gb)]
 
     if model_cfg.kv_bits > 0:
         cmd += ["--kv-bits", str(model_cfg.kv_bits)]
