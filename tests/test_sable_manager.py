@@ -99,7 +99,10 @@ def manager(monkeypatch, tmp_path):
 
         async def get(self, url, timeout):
             assert url.endswith("/health")
-            return SimpleNamespace(status_code=200 if scenario.workers[-1].healthy() else 503)
+            return SimpleNamespace(
+                status_code=200 if scenario.workers[-1].healthy() else 503,
+                json=lambda: {"model_ready": True},
+            )
 
     pm.asyncio = SimpleNamespace(
         Event=asyncio.Event, create_task=asyncio.create_task, sleep=sleep, wait_for=wait_for

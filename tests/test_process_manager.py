@@ -410,6 +410,76 @@ def test_mtp_verify_scan_not_emitted_for_text(monkeypatch):
     assert "--mtp-verify-scan" not in pm._build_command(model)
 
 
+def test_build_command_uses_max_kv_size_for_vision(reloaded_pm, monkeypatch, tmp_path):
+    """Vision models get mlx_vlm's --max-kv-size, never --max-kv-cache-size."""
+    exe = tmp_path / "mlx_vlm.server"
+    exe.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(reloaded_pm, "_MLX_VLM_SERVER", exe)
+
+    cfg = reloaded_pm.config.ModelConfig(
+        name="vision-model", type="vision", hf_path="/models/vision", max_kv_cache_size=4096
+    )
+    cmd = reloaded_pm._build_command(cfg)
+
+    assert cmd[cmd.index("--max-kv-size") + 1] == "4096"
+    assert "--max-kv-cache-size" not in cmd
+
+
+def test_build_command_ignores_kv_cap_for_text(reloaded_pm, monkeypatch, tmp_path, caplog):
+    """mlx_lm.server has no token-based KV cap, so the flag must be omitted."""
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    exe = tmp_path / "mlx_lm.server"
+    exe.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(reloaded_pm, "_MLX_LM_SERVER", exe)
+
+    cfg = reloaded_pm.config.ModelConfig(
+        name="text-model", type="text", hf_path="/models/text", max_kv_cache_size=4096
+    )
+    cmd = reloaded_pm._build_command(cfg)
+
+    assert "--max-kv-size" not in cmd
+    assert "--max-kv-cache-size" not in cmd
+    assert "max_kv_cache_size is ignored" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Readiness gate — /health 200 is not enough while mlx_vlm is preloading
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, {"status": "ok"}, "ready"),  # mlx_lm / older mlx_vlm: no readiness fields
+        (200, {"model_ready": True, "preload_in_progress": False}, "ready"),
+        (200, {"model_ready": False, "preload_in_progress": True}, "loading"),
+        (200, {"model_ready": False, "preload_in_progress": False}, "loading"),
+        (
+            200,
+            {
+                "model_ready": False,
+                "preload_in_progress": False,
+                "preload_failures": {"default": {"error": "boom"}},
+            },
+            "failed",
+        ),
+        (503, {"model_ready": True}, "loading"),
+    ],
+)
+def test_health_status(reloaded_pm, status, body, expected):
+    import httpx
+
+    assert reloaded_pm._health_status(httpx.Response(status, json=body)) == expected
+
+
+def test_health_status_non_json_200_is_ready(reloaded_pm):
+    import httpx
+
+    assert reloaded_pm._health_status(httpx.Response(200, text="OK")) == "ready"
+
+
 # ---------------------------------------------------------------------------
 # Worker exit after READY — reap instead of serving 500 forever
 # ---------------------------------------------------------------------------
@@ -471,3 +541,41 @@ async def test_ensure_model_reloads_after_worker_exit(reloaded_pm, monkeypatch):
     assert cold is True
     # No failure cooldown: the crash is not a load failure.
     assert reloaded_pm._failure_cooldown_remaining("test-text-model") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", ["vision", "text"])
+async def test_failed_preload_ends_the_worker_and_reports_the_failure(
+    reloaded_pm, monkeypatch, model_type
+):
+    """A server that stays up after a failed preload is stopped, never READY nor waited out."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    rpm = reloaded_pm
+    worker = SimpleNamespace(pid=7, returncode=None)
+    worker.poll = lambda: worker.returncode
+    worker.terminate = lambda: setattr(worker, "returncode", -15)
+
+    def respond(_request):
+        return httpx.Response(
+            200, json={"model_ready": False, "preload_failures": {"text_generation": "x"}}
+        )
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        rpm.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(respond))
+    )
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(rpm.asyncio, "sleep", no_wait)
+    name = "test-text-model"
+    rpm.config.MODELS[name].type = model_type
+    rpm._process, rpm._active_model, rpm._attempt = worker, name, None
+    rpm._state = rpm.ModelState.LOADING
+    await rpm._health_check_loop(worker)
+    assert worker.returncode == -15
+    assert rpm._state == rpm.ModelState.FAILED

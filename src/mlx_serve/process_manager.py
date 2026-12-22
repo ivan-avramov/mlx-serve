@@ -181,9 +181,19 @@ def _build_command(model_cfg: config.ModelConfig) -> list[str]:
         cmd += ["--max-tokens", str(model_cfg.context_length)]
     if model_cfg.max_kv_cache_size > 0:
         if model_cfg.type == "vision":
+            # mlx_vlm.server exposes the token-based cap as --max-kv-size.
             cmd += ["--max-kv-size", str(model_cfg.max_kv_cache_size)]
         else:
-            cmd += ["--max-kv-cache-size", str(model_cfg.max_kv_cache_size)]
+            # mlx_lm.server has no token-based KV cache cap (it only offers
+            # --prompt-cache-size and --prompt-cache-bytes), so passing the
+            # old --max-kv-cache-size flag made the subprocess exit with
+            # "unrecognized arguments" and every request fail with a 503.
+            logger.warning(
+                "max_kv_cache_size is ignored for %s model %r: "
+                "mlx_lm.server does not expose a token-based KV cache cap",
+                model_cfg.type,
+                model_cfg.name,
+            )
     if model_cfg.kv_prealloc_tokens > 0 and model_cfg.type == "vision":
         cmd += ["--kv-prealloc-tokens", str(model_cfg.kv_prealloc_tokens)]
     if model_cfg.type == "vision" and model_cfg.cache_session_shrink is not None:
@@ -544,6 +554,26 @@ async def _terminate_current() -> None:
         )
 
 
+def _health_status(resp: httpx.Response) -> str:
+    """Classify a subprocess /health response as "ready", "loading" or "failed".
+
+    mlx_vlm.server (>=0.8) answers 200 while it is still preloading the model
+    and reports the real state in ``model_ready`` / ``preload_in_progress``.
+    Servers without those fields (mlx_lm, older mlx_vlm) are ready on any 200.
+    """
+    if resp.status_code != 200:
+        return "loading"
+    try:
+        body = resp.json()
+    except ValueError:
+        return "ready"
+    if not isinstance(body, dict) or body.get("model_ready", True):
+        return "ready"
+    if not body.get("preload_in_progress") and body.get("preload_failures"):
+        return "failed"
+    return "loading"
+
+
 def _reap_exited_worker() -> bool:
     """Notice a READY worker that has exited on its own (crash, OOM kill, external kill).
 
@@ -687,7 +717,14 @@ async def _health_check_loop(worker=None) -> None:
                         f"http://127.0.0.1:{config.MLX_PORT}/health",
                         timeout=min(2, remaining),
                     )
-                    verified = resp.status_code == 200
+                    health = _health_status(resp)
+                    if health == "failed" and _process is worker:
+                        # Preload failed but the server stays up; kill it so the
+                        # next iteration reports the failure instead of waiting
+                        # out the full readiness timeout.
+                        logger.error(f"Model {model_name} preload failed: {resp.text[:500]}")
+                        worker.terminate()
+                    verified = health == "ready"
                 if _process is not worker or _active_model != model_name:
                     return
                 if verified and worker.poll() is None:
