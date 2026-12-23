@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -88,6 +89,7 @@ _stderr_log_path: pathlib.Path | None = None
 _stderr_log_handle = None
 _inactivity_timeout: int = config.INACTIVITY_TIMEOUT  # overridable per-request
 _loading_started_at: float | None = None  # monotonic time when loading began
+_requests_in_flight: set[object] = set()  # requests the active worker is answering
 
 # Failure tracking (circuit breaker / cooldown)
 _last_failure_at: float | None = None  # monotonic timestamp of last failure
@@ -508,6 +510,20 @@ def _fail_spawn(model_name: str) -> None:
     _ready_event.set()
 
 
+async def _stop_worker(worker: subprocess.Popen) -> None:
+    """Terminate a worker and wait for it to exit; kill it after five seconds."""
+    worker.terminate()
+    try:
+        await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, worker.wait),
+            timeout=5,
+        )
+    except TimeoutError:
+        logger.warning(f"Subprocess did not exit gracefully, killing pid={worker.pid}")
+        worker.kill()
+        await asyncio.get_running_loop().run_in_executor(None, worker.wait)
+
+
 async def _terminate_current() -> None:
     global \
         _attempt, \
@@ -525,18 +541,10 @@ async def _terminate_current() -> None:
     _ready_event.set()
     _ready_event = asyncio.Event()
     _inactivity_timeout = config.INACTIVITY_TIMEOUT
+    _requests_in_flight.clear()  # they end with this worker, not with the next one
     if worker is not None:
         logger.info(f"Terminating subprocess for model={prev_model} pid={worker.pid}")
-        worker.terminate()
-        try:
-            await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(None, worker.wait),
-                timeout=5,
-            )
-        except TimeoutError:
-            logger.warning(f"Subprocess did not exit gracefully, killing pid={worker.pid}")
-            worker.kill()
-            await asyncio.get_running_loop().run_in_executor(None, worker.wait)
+        await _stop_worker(worker)
     if _stderr_log_handle is not None:
         _stderr_log_handle.close()
         _stderr_log_handle = None
@@ -786,6 +794,11 @@ async def _health_check_loop(worker=None) -> None:
     logger.error(
         f"Model {_active_model} timed out after {readiness_timeout}s (logs: {_stderr_log_path})"
     )
+    # A worker that never became ready can still hold the model's memory. The next
+    # request starts a new one, so do not keep this one until then.
+    async with _switch_lock:
+        if worker is not None and _process is worker and worker.poll() is None:
+            await _stop_worker(worker)
 
 
 async def _switch_model(model_name: str) -> None:
@@ -893,9 +906,26 @@ async def ensure_model(model_name: str) -> bool:
 
 
 def set_keep_alive(seconds: int) -> None:
-    """Override the inactivity timeout for the current model session."""
+    """Override the inactivity timeout for the current model session.
+
+    A negative value disables it. Loading a model resets it, so set it after ``ensure_model``.
+    """
     global _inactivity_timeout
     _inactivity_timeout = seconds
+
+
+def begin_request() -> Callable[[], None]:
+    """Mark the active worker as busy until the returned function is called."""
+    request = object()
+    _requests_in_flight.add(request)
+
+    def end() -> None:
+        global _last_request_at
+        if request in _requests_in_flight:
+            _requests_in_flight.remove(request)
+            _last_request_at = datetime.now(UTC)  # idle time starts here
+
+    return end
 
 
 async def start_inactivity_watcher() -> None:
@@ -906,6 +936,8 @@ async def start_inactivity_watcher() -> None:
             _reap_exited_worker()
             if (
                 _state == ModelState.READY
+                and not _requests_in_flight
+                and _inactivity_timeout >= 0
                 and _last_request_at is not None
                 and datetime.now(UTC) - _last_request_at > timedelta(seconds=_inactivity_timeout)
             ):
@@ -934,7 +966,12 @@ def get_status(*, reap: bool = True) -> dict:
     if reap:
         _reap_exited_worker()
     unload_at = None
-    if _last_request_at is not None and _inactivity_timeout > 0 and _state == ModelState.READY:
+    if (
+        _last_request_at is not None
+        and _inactivity_timeout > 0
+        and not _requests_in_flight
+        and _state == ModelState.READY
+    ):
         unload_at = (_last_request_at + timedelta(seconds=_inactivity_timeout)).isoformat()
     status = {
         "active_model": _active_model,

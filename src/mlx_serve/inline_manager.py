@@ -348,6 +348,7 @@ async def start_inactivity_watcher() -> None:
         await asyncio.sleep(30)
         if (
             _state == InlineModelState.READY
+            and _inactivity_timeout >= 0
             and _last_request_at is not None
             and datetime.now(UTC) - _last_request_at > timedelta(seconds=_inactivity_timeout)
         ):

@@ -8,6 +8,7 @@ import pathlib
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from functools import lru_cache
 from importlib import metadata
 from typing import Any
@@ -321,10 +322,10 @@ async def load_model(request: Request) -> dict:
     model_cfg = config.MODELS[model_name]
 
     if model_cfg.type in ("text", "vision"):
-        if keep_alive is not None:
-            process_manager.set_keep_alive(keep_alive)
         await inline_manager.unload()
         await process_manager.ensure_model(model_name)
+        if keep_alive is not None:
+            process_manager.set_keep_alive(keep_alive)
     else:
         if keep_alive is not None:
             inline_manager.set_keep_alive(keep_alive)
@@ -465,8 +466,6 @@ async def _proxy_text_generation(request: Request, backend_path: str) -> Any:
         )
 
     keep_alive = _parse_keep_alive(body.get("keep_alive"))
-    if keep_alive is not None:
-        process_manager.set_keep_alive(keep_alive)
 
     logger.info(f"POST {backend_path} model={model_name} stream={body.get('stream', False)}")
 
@@ -474,6 +473,8 @@ async def _proxy_text_generation(request: Request, backend_path: str) -> Any:
     await inline_manager.unload()
     request_start = time.monotonic()
     cold_start = await process_manager.ensure_model(model_name)
+    if keep_alive is not None:
+        process_manager.set_keep_alive(keep_alive)
 
     if cold_start:
         events.emit(events.EventType.REQUEST_COLD_START, model=model_name)
@@ -489,8 +490,11 @@ async def _proxy_text_generation(request: Request, backend_path: str) -> Any:
 
     target = f"http://127.0.0.1:{config.MLX_PORT}{backend_path}"
 
-    if body.get("stream"):
-        return await _instrumented_stream_response(
+    # The worker stays loaded until this response has ended, however it ends.
+    end_request = process_manager.begin_request()
+    forward = _instrumented_stream_response if body.get("stream") else _instrumented_proxy_response
+    try:
+        response = await forward(
             target,
             body,
             request.headers,
@@ -499,16 +503,14 @@ async def _proxy_text_generation(request: Request, backend_path: str) -> Any:
             cold_start,
             endpoint=backend_path,
         )
+    except BaseException:
+        end_request()
+        raise
+    if isinstance(response, _WorkerStream):
+        response.on_end = end_request
     else:
-        return await _instrumented_proxy_response(
-            target,
-            body,
-            request.headers,
-            model_name,
-            request_start,
-            cold_start,
-            endpoint=backend_path,
-        )
+        end_request()
+    return response
 
 
 @router.post("/chat/completions")
@@ -595,6 +597,19 @@ def _tool_text(delta: dict) -> bool:
     return isinstance(calls, list) and any(
         isinstance(call, dict) and has_function_text(call.get("function")) for call in calls
     )
+
+
+class _WorkerStream(StreamingResponse):
+    """A stream that reports its end, also when the client left before the first chunk."""
+
+    on_end: Callable[[], None] | None = None
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self.on_end is not None:
+                self.on_end()
 
 
 async def _instrumented_stream_response(
@@ -775,7 +790,7 @@ async def _instrumented_stream_response(
             )
         )
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return _WorkerStream(generate(), media_type="text/event-stream")
 
 
 # ---------------------------------------------------------------------------
