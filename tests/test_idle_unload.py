@@ -110,7 +110,12 @@ def served(ready, monkeypatch):
     """The real router in front of a fake worker that waits for `release` before it answers."""
     gate = SimpleNamespace(started=asyncio.Event(), release=asyncio.Event(), fail=False)
 
+    gate.closed = 0
+
     class Body(httpx.AsyncByteStream):
+        async def aclose(self):
+            gate.closed += 1
+
         async def __aiter__(self):
             yield b'data: {"choices": [{"delta": {"content": "a"}}]}\n\n'
             gate.started.set()
@@ -202,8 +207,11 @@ async def test_a_disconnected_stream_releases_its_worker(ready, served, monkeypa
         "client": ("127.0.0.1", 1),
         "server": ("127.0.0.1", 2),
     }
-    with pytest.raises(BaseException):  # noqa: B017 -- the server decides which
-        await asyncio.wait_for(served.app(scope, receive, send), 5)
+    call = asyncio.create_task(served.app(scope, receive, send))
+    done, _ = await asyncio.wait({call}, timeout=5)
+    assert done, "the disconnect did not end the response"
+    assert call.exception() is not None
+    assert served.closed == 1  # the worker is told to stop generating
     expire()
     await tick(monkeypatch)
     assert ready.returncode == -15
@@ -213,13 +221,31 @@ async def test_a_replaced_worker_does_not_inherit_running_requests(ready, monkey
     end = pm.begin_request()
     await pm._terminate_current()
     pm._process, pm._active_model, pm._state = Worker(), MODEL, pm.ModelState.READY
+    end_second = pm.begin_request()
     expire()
-    before = pm._last_request_at
-    end()  # the old request ends late
+    before, second = pm._last_request_at, pm._process
+    end()  # the old request ends late: it changes nothing for the new worker
     assert pm._last_request_at == before
-    second = pm._process
+    await tick(monkeypatch)
+    assert second.returncode is None
+    end_second()
+    expire()
     await tick(monkeypatch)
     assert second.returncode == -15
+
+
+async def test_a_worker_is_not_idle_when_it_becomes_ready(ready, monkeypatch):
+    """The request that caused the load has not resumed yet when the watcher looks."""
+    pm._state = pm.ModelState.LOADING
+    monkeypatch.setattr(pm, "_readiness_timeout", lambda _cfg: 60)
+    monkeypatch.setattr(pm, "_loading_started_at", 1.0)
+    real = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200, json={"model_ready": True}))
+    monkeypatch.setattr(pm.httpx, "AsyncClient", lambda **_kw: real(transport=transport))
+    await pm._health_check_loop(ready)
+    assert pm._state == pm.ModelState.READY
+    await tick(monkeypatch)
+    assert ready.returncode is None
 
 
 @pytest.mark.parametrize("route", ["load", "chat"])

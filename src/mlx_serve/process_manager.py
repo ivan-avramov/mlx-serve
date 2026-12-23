@@ -618,7 +618,7 @@ def _reap_exited_worker() -> bool:
 
 async def _health_check_loop(worker=None) -> None:
     """Poll worker readiness every 2s until READY or startup timeout."""
-    global _process, _state, _stderr_log_handle
+    global _process, _state, _stderr_log_handle, _last_request_at
     if worker is None:
         worker = _process
     model_name = _active_model
@@ -736,6 +736,7 @@ async def _health_check_loop(worker=None) -> None:
                 if _process is not worker or _active_model != model_name:
                     return
                 if verified and worker.poll() is None:
+                    _last_request_at = datetime.now(UTC)  # not idle since the previous model
                     _state = ModelState.READY
                     _ready_event.set()
                     _clear_failure()

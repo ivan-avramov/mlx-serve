@@ -600,16 +600,22 @@ def _tool_text(delta: dict) -> bool:
 
 
 class _WorkerStream(StreamingResponse):
-    """A stream that reports its end, also when the client left before the first chunk."""
+    """A worker's stream. It closes the worker's response and reports its end, also when the
+    client left before the first chunk and the body iterator never ran."""
 
+    upstream: httpx.Response | None = None
     on_end: Callable[[], None] | None = None
 
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            if self.on_end is not None:
-                self.on_end()
+            try:
+                if self.upstream is not None:
+                    await self.upstream.aclose()
+            finally:
+                if self.on_end is not None:
+                    self.on_end()
 
 
 async def _instrumented_stream_response(
@@ -790,7 +796,9 @@ async def _instrumented_stream_response(
             )
         )
 
-    return _WorkerStream(generate(), media_type="text/event-stream")
+    response = _WorkerStream(generate(), media_type="text/event-stream")
+    response.upstream = resp
+    return response
 
 
 # ---------------------------------------------------------------------------
